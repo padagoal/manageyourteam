@@ -207,31 +207,50 @@ function useDragZoom() {
   const [pan, setPan] = useState({ x: 0, y: 0 })
   const isPanningRef = useRef(false)
   const lastRef = useRef({ x: 0, y: 0 })
+  const rafIdRef = useRef<number | null>(null)
+  const zoomRef = useRef(1)
+  const panRef = useRef({ x: 0, y: 0 })
+  const pendingZoomRef = useRef<number | null>(null)
+  const pendingPanRef = useRef<{ x: number; y: number } | null>(null)
 
-  const onWheel = (e: React.WheelEvent) => {
-    e.preventDefault()
+  useEffect(() => {
+    zoomRef.current = zoom
+  }, [zoom])
+  useEffect(() => {
+    panRef.current = pan
+  }, [pan])
+
+  const onWheel = (e: { ctrlKey: boolean; metaKey: boolean; deltaX: number; deltaY: number; clientX: number; clientY: number; currentTarget: EventTarget & HTMLElement }) => {
     // With Ctrl/Cmd key: zoom toward cursor. Otherwise: pan using scroll deltas
     if (e.ctrlKey || e.metaKey) {
       const rect = (e.currentTarget as HTMLElement).getBoundingClientRect()
       const mouseX = e.clientX - rect.left
       const mouseY = e.clientY - rect.top
-      // Smooth, slower zoom like FigJam
       const ZOOM_SENSITIVITY = 1.0018
       const factor = Math.pow(ZOOM_SENSITIVITY, -e.deltaY)
-      setZoom((prevZoom) => {
-        const nextZoom = Math.min(2.2, Math.max(0.4, prevZoom * factor))
-        setPan((prevPan) => {
-          const worldX = (mouseX - prevPan.x) / prevZoom
-          const worldY = (mouseY - prevPan.y) / prevZoom
-          const nextPanX = mouseX - worldX * nextZoom
-          const nextPanY = mouseY - worldY * nextZoom
-          return { x: nextPanX, y: nextPanY }
-        })
-        return nextZoom
-      })
+      const prevZoom = pendingZoomRef.current ?? zoomRef.current
+      const prevPan = pendingPanRef.current ?? panRef.current
+      const nextZoom = Math.min(2.2, Math.max(0.4, prevZoom * factor))
+      const worldX = (mouseX - prevPan.x) / prevZoom
+      const worldY = (mouseY - prevPan.y) / prevZoom
+      const nextPanX = mouseX - worldX * nextZoom
+      const nextPanY = mouseY - worldY * nextZoom
+      pendingZoomRef.current = nextZoom
+      pendingPanRef.current = { x: nextPanX, y: nextPanY }
     } else {
       const PAN_MULTIPLIER = 1
-      setPan((prev) => ({ x: prev.x - e.deltaX * PAN_MULTIPLIER, y: prev.y - e.deltaY * PAN_MULTIPLIER }))
+      const prevPan = pendingPanRef.current ?? panRef.current
+      pendingPanRef.current = { x: prevPan.x - e.deltaX * PAN_MULTIPLIER, y: prevPan.y - e.deltaY * PAN_MULTIPLIER }
+    }
+
+    if (rafIdRef.current === null) {
+      rafIdRef.current = window.requestAnimationFrame(() => {
+        rafIdRef.current = null
+        if (pendingZoomRef.current !== null) setZoom(pendingZoomRef.current)
+        if (pendingPanRef.current !== null) setPan(pendingPanRef.current)
+        pendingZoomRef.current = null
+        pendingPanRef.current = null
+      })
     }
   }
 
@@ -259,6 +278,8 @@ function useDragZoom() {
 // Removed StatusBadge to simplify card footer
 
 export default function App() {
+  const HOVERS_DISABLED = false
+  const INTERACTIONS_DISABLED = false
   const [nodes, setNodes] = useState<PersonRole[]>(initialData)
   const [connections, setConnections] = useState<Connection[]>([])
   const [statusModal, setStatusModal] = useState<{ id: string; next: Status } | null>(null)
@@ -282,10 +303,9 @@ export default function App() {
   const [hiddenAutoConnections, setHiddenAutoConnections] = useState<Set<string>>(new Set())
 
   const { zoom, pan, onWheel, onMouseDown, onMouseMove, onMouseUp } = useDragZoom()
-  const zoomRef = useRef(1)
-  useEffect(() => {
-    zoomRef.current = zoom
-  }, [zoom])
+  const canvasRef = useRef<HTMLDivElement | null>(null)
+  // Note: We avoid measuring node sizes using transformed bounding boxes to
+  // prevent subpixel-induced ResizeObserver churn. See `makeMeasureRef`.
 
   const startDrag = (e: React.MouseEvent, id: string) => {
     const rect = (e.currentTarget as HTMLElement).getBoundingClientRect()
@@ -384,26 +404,9 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  // Track node sizes to anchor connectors to card edges
-  const [nodeSizes, setNodeSizes] = useState<Record<string, { w: number; h: number }>>({})
-  const makeMeasureRef = (id: string) => (el: HTMLDivElement | null) => {
-    if (!el) return
-    const apply = () => {
-      const rect = el.getBoundingClientRect()
-      const scale = zoomRef.current || 1
-      setNodeSizes((prev) => {
-        const cur = prev[id]
-        const w = rect.width / scale
-        const h = rect.height / scale
-        if (cur && cur.w === w && cur.h === h) return prev
-        return { ...prev, [id]: { w, h } }
-      })
-    }
-    apply()
-    const ro = new ResizeObserver(apply)
-    ro.observe(el)
-    ;(el as any).__ro = ro
-  }
+  // Track node sizes to anchor connectors to card edges (disabled dynamic measurement)
+  const nodeSizes: Record<string, { w: number; h: number }> = {}
+  const makeMeasureRef = (_id: string) => (_el: HTMLDivElement | null) => {}
 
   const getRightAnchor = (id: string) => {
     const n = nodes.find((x) => x.id === id)
@@ -448,18 +451,39 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey)
   }, [createOpen, statusModal])
 
+  // Attach a non-passive wheel listener so preventDefault works for horizontal back/forward gestures
+  useEffect(() => {
+    const el = canvasRef.current
+    if (!el) return
+    const handler = (ev: WheelEvent) => {
+      // Block browser navigation and native scrolling while we pan/zoom
+      ev.preventDefault()
+      onWheel({
+        ctrlKey: ev.ctrlKey,
+        metaKey: ev.metaKey,
+        deltaX: ev.deltaX,
+        deltaY: ev.deltaY,
+        clientX: ev.clientX,
+        clientY: ev.clientY,
+        currentTarget: el,
+      })
+    }
+    el.addEventListener('wheel', handler, { passive: false })
+    return () => el.removeEventListener('wheel', handler)
+  }, [onWheel])
+
   const NodeCard = ({ n }: { n: PersonRole }) => {
     const colors = STATUS_PALETTE[n.status]
     return (
       <div
         data-node
         onMouseDown={(e) => startDrag(e, n.id)}
-        onMouseEnter={() => {
+        onMouseEnter={!HOVERS_DISABLED ? () => {
           if (connectDrag && connectDrag.fromId !== n.id) setConnectHoverId(n.id)
-        }}
-        onMouseLeave={() => {
+        } : undefined}
+        onMouseLeave={!HOVERS_DISABLED ? () => {
           if (connectHoverId === n.id) setConnectHoverId(null)
-        }}
+        } : undefined}
         className="group absolute select-none rounded-2xl shadow-sm"
         style={{ left: n.x, top: n.y, width: 420, backgroundColor: colors.body, border: `2px solid ${colors.border}` }}
         ref={makeMeasureRef(n.id)}
@@ -513,17 +537,19 @@ export default function App() {
           </div>
         </div>
         {/* Connect handle (appears on hover) */}
-        <button
-          aria-label="Create connection"
-          onMouseDown={(e) => {
-            e.stopPropagation()
-            startConnectFrom(n.id)
-          }}
-          className="absolute right-[-10px] top-1/2 -translate-y-1/2 h-6 w-6 rounded-full bg-gray-900 text-white grid place-items-center shadow cursor-crosshair opacity-0 group-hover:opacity-100"
-          title="Drag to another card to connect"
-        >
-          +
-        </button>
+        {!HOVERS_DISABLED && (
+          <button
+            aria-label="Create connection"
+            onMouseDown={(e) => {
+              e.stopPropagation()
+              startConnectFrom(n.id)
+            }}
+            className="absolute right-[-10px] top-1/2 -translate-y-1/2 h-6 w-6 rounded-full bg-gray-900 text-white grid place-items-center shadow cursor-crosshair opacity-0 group-hover:opacity-100"
+            title="Drag to another card to connect"
+          >
+            +
+          </button>
+        )}
       </div>
     )
   }
@@ -544,10 +570,10 @@ export default function App() {
           fill="none"
           vectorEffect="non-scaling-stroke"
           shapeRendering="geometricPrecision"
-          pointerEvents="stroke"
+          pointerEvents={HOVERS_DISABLED ? 'none' : 'stroke'}
           style={{ cursor: 'pointer' }}
-          onMouseEnter={() => setHoveredConnectionId(c.id)}
-          onMouseLeave={() => setHoveredConnectionId((h) => (h === c.id ? null : h))}
+          onMouseEnter={!HOVERS_DISABLED ? () => setHoveredConnectionId(c.id) : undefined}
+          onMouseLeave={!HOVERS_DISABLED ? () => setHoveredConnectionId((h) => (h === c.id ? null : h)) : undefined}
         />
       )
     }
@@ -611,10 +637,10 @@ export default function App() {
               fill="none"
               vectorEffect="non-scaling-stroke"
               shapeRendering="geometricPrecision"
-            pointerEvents="stroke"
+            pointerEvents={HOVERS_DISABLED ? 'none' : 'stroke'}
             style={{ cursor: 'pointer' }}
-            onMouseEnter={() => setHoveredAutoKey(key)}
-            onMouseLeave={() => setHoveredAutoKey((h) => (h === key ? null : h))}
+            onMouseEnter={!HOVERS_DISABLED ? () => setHoveredAutoKey(key) : undefined}
+            onMouseLeave={!HOVERS_DISABLED ? () => setHoveredAutoKey((h) => (h === key ? null : h)) : undefined}
             />
           )
       }
@@ -679,15 +705,15 @@ export default function App() {
 
       <div
         className="relative flex-1 overflow-hidden bg-[radial-gradient(circle_at_1px_1px,#e5e7eb_1px,transparent_1px)]"
-        style={{ backgroundSize: '24px 24px' }}
-        onWheel={onWheel}
-        onMouseDown={onMouseDown}
-        onMouseMove={onCanvasMouseMove}
-        onMouseUp={onCanvasMouseUp}
+        style={{ backgroundSize: '24px 24px', overscrollBehaviorX: 'none', overscrollBehaviorY: 'none', touchAction: 'none' }}
+        ref={canvasRef}
+        onMouseDown={INTERACTIONS_DISABLED ? undefined : onMouseDown}
+        onMouseMove={INTERACTIONS_DISABLED ? undefined : onCanvasMouseMove}
+        onMouseUp={INTERACTIONS_DISABLED ? undefined : onCanvasMouseUp}
       >
         <div
           className="absolute inset-0 origin-top-left"
-          style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }}
+          style={{ transform: INTERACTIONS_DISABLED ? 'translate(0px, 0px) scale(1)' : `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }}
         >
           <svg className="absolute inset-0 w-full h-full z-0" style={{ overflow: 'visible' }}>
             <ConnectionSvg />
@@ -698,7 +724,7 @@ export default function App() {
             <NodeCard key={n.id} n={n} />
           ))}
           {/* Delete button for manual connections */}
-          {hoveredConnectionId && (() => {
+          {!HOVERS_DISABLED && hoveredConnectionId && (() => {
             const c = connections.find((x) => x.id === hoveredConnectionId)
             if (!c) return null
             const mid = getConnectionMidpoint(c)
@@ -720,7 +746,7 @@ export default function App() {
           })()}
 
           {/* Delete button for automatic connections */}
-          {hoveredAutoKey && (() => {
+          {!HOVERS_DISABLED && hoveredAutoKey && (() => {
             const [fromId, toId] = hoveredAutoKey.split('__')
             const a = getRightAnchor(fromId)
             const b = getLeftAnchor(toId)
